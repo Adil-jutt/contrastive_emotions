@@ -10,8 +10,176 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 
+
+# ---------------------------------------------------------------------------
+# Landmark Normalization
+# ---------------------------------------------------------------------------
+
+class LandmarkNormalizer:
+    """
+    Face-relative normalization of MediaPipe landmarks.
+
+    Removes absolute head position (translation) and scale — these vary by
+    camera distance and head pose across speakers but carry no emotion signal.
+
+    MediaPipe landmark indices used:
+      - 1:   nose tip  (translation reference)
+      - 33:  right eye inner corner
+      - 263: left eye inner corner  (scale reference: inter-ocular distance)
+    """
+
+    NOSE_TIP  = 1
+    RIGHT_EYE = 33
+    LEFT_EYE  = 263
+
+    def __call__(self, lmk: np.ndarray) -> np.ndarray:
+        # lmk: (T, 468, 3) float32
+        # 1. Center each frame on nose tip
+        nose = lmk[:, self.NOSE_TIP, :]          # (T, 3)
+        lmk  = lmk - nose[:, np.newaxis, :]      # (T, 468, 3)
+
+        # 2. Scale-normalize by inter-ocular distance per frame
+        right = lmk[:, self.RIGHT_EYE, :]        # (T, 3)
+        left  = lmk[:, self.LEFT_EYE,  :]        # (T, 3)
+        iod   = np.linalg.norm(right - left, axis=1, keepdims=True)  # (T, 1)
+        lmk   = lmk / np.maximum(iod[:, np.newaxis, :], 1e-6)        # (T, 468, 3)
+
+        return lmk
+
+
+# ---------------------------------------------------------------------------
+# Landmark Augmentation
+# ---------------------------------------------------------------------------
+
+class AugmentedLandmarkView:
+    """
+    Produces two stochastically augmented views of a landmark sequence.
+
+    Input:  (T_orig, 468, 3) float32 tensor — full sequence after normalization
+    Output: list of two (num_frames, 1404) tensors with independent augmentations
+
+    Augmentation pipeline (applied independently per view):
+      1. Temporal jitter:     random frame subsampling (different per view)
+      2. Spatial noise:       small Gaussian perturbation on normalized coords
+      3. Temporal masking:    zero out a random contiguous block of frames
+      4. Coordinate dropout:  zero out a random subset of landmarks per view
+    """
+
+    def __init__(
+        self,
+        num_frames: int = 16,
+        spatial_noise_std: float = 0.01,
+        temporal_mask_prob: float = 0.5,
+        temporal_mask_ratio: float = 0.25,
+        coord_dropout_prob: float = 0.3,
+        coord_dropout_ratio: float = 0.1,
+    ):
+        self.num_frames = num_frames
+        self.spatial_noise_std = spatial_noise_std
+        self.temporal_mask_prob = temporal_mask_prob
+        self.temporal_mask_frames = max(1, int(num_frames * temporal_mask_ratio))
+        self.coord_dropout_prob = coord_dropout_prob
+        self.coord_dropout_n = max(1, int(468 * coord_dropout_ratio))  # ~47 landmarks
+
+    def _augment(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (T_orig, 468, 3)
+        T_orig = x.shape[0]
+
+        # 1. Random temporal subsampling — core augmentation: each view gets
+        #    different frames, forcing the model to learn temporal invariance.
+        base = torch.linspace(0, T_orig - 1, self.num_frames)
+        jitter_range = max(1, T_orig // self.num_frames // 2)
+        jitter = (torch.rand(self.num_frames) * 2 - 1) * jitter_range
+        idx = (base + jitter).clamp(0, T_orig - 1).long()
+        x = x[idx]                               # (num_frames, 468, 3)
+
+        # 2. Spatial noise on normalized face-relative coordinates
+        x = x + torch.randn_like(x) * self.spatial_noise_std
+
+        # Flatten to (T, 1404) for further augmentations
+        x = x.view(self.num_frames, -1)          # (num_frames, 1404)
+
+        # 3. Temporal masking: zero out a contiguous block of frames
+        if torch.rand(1).item() < self.temporal_mask_prob:
+            n = self.temporal_mask_frames
+            start = torch.randint(0, max(1, self.num_frames - n + 1), (1,)).item()
+            x[start:start + n] = 0.0
+
+        # 4. Coordinate dropout: zero out random landmarks (all 3 coords)
+        if torch.rand(1).item() < self.coord_dropout_prob:
+            lmk_idx   = torch.randperm(468)[:self.coord_dropout_n]
+            coord_idx = torch.cat([lmk_idx * 3 + c for c in range(3)])
+            x[:, coord_idx] = 0.0
+
+        return x
+
+    def __call__(self, x: torch.Tensor) -> list:
+        return [self._augment(x), self._augment(x)]
+
+
+# ---------------------------------------------------------------------------
+# Class-Balanced Batch Sampler
+# ---------------------------------------------------------------------------
+
+class EmotionBalancedSampler(Sampler):
+    """
+    Guarantees `samples_per_class` samples from each emotion class per batch.
+
+    Recommended: batch_size=48, samples_per_class=8
+      → 6 classes × 8 = 48 samples per batch
+      → Each anchor sees 7 positives (vs ~2 with random sampling at batch=16)
+
+    Note: use as `batch_sampler` in DataLoader (replaces batch_size/shuffle/drop_last).
+    """
+
+    def __init__(
+        self,
+        dataset,                  # LandmarkDataset
+        batch_size: int,
+        samples_per_class: int,
+        seed: int = 42,
+    ):
+        assert batch_size % samples_per_class == 0, (
+            f"batch_size ({batch_size}) must be divisible by samples_per_class ({samples_per_class})"
+        )
+        self.groups = dataset.get_emotion_groups()   # {label: [indices]}
+        self.batch_size = batch_size
+        self.K = samples_per_class
+        self.rng = np.random.default_rng(seed)
+
+    def __iter__(self):
+        # Shuffle each class's indices at the start of every epoch
+        shuffled = {
+            lbl: self.rng.permutation(idx).tolist()
+            for lbl, idx in self.groups.items()
+        }
+        pointers = {lbl: 0 for lbl in shuffled}
+
+        while True:
+            # Stop when any class runs out of samples
+            if any(pointers[lbl] + self.K > len(shuffled[lbl]) for lbl in shuffled):
+                break
+
+            batch = []
+            for lbl in self.groups.keys():
+                p = pointers[lbl]
+                batch.extend(shuffled[lbl][p:p + self.K])
+                pointers[lbl] += self.K
+
+            self.rng.shuffle(batch)   # shuffle within batch to avoid label ordering
+            yield batch
+
+    def __len__(self):
+        min_class_size = min(len(v) for v in self.groups.values())
+        batches_per_class = min_class_size // self.K
+        return batches_per_class
+
+
+# ---------------------------------------------------------------------------
+# Uniform Temporal Sampling Helper
+# ---------------------------------------------------------------------------
 
 def _uniform_indices(total: int, n: int) -> np.ndarray:
     """Return n indices uniformly spread over [0, total)."""
@@ -21,6 +189,10 @@ def _uniform_indices(total: int, n: int) -> np.ndarray:
         return np.concatenate([idx, pad])
     return np.linspace(0, total - 1, n, dtype=int)
 
+
+# ---------------------------------------------------------------------------
+# Dataset
+# ---------------------------------------------------------------------------
 
 class LandmarkDataset(Dataset):
     """Load pre-extracted MediaPipe landmarks for SSL pretraining."""
@@ -37,10 +209,11 @@ class LandmarkDataset(Dataset):
     ):
         if split is not None:
             assert split in ("train", "val"), f"split must be 'train' or 'val', got '{split}'"
-        
+
         self.lmk_dir = Path(lmk_dir)
         self.num_frames = num_frames
         self.transform = transform
+        self.normalizer = LandmarkNormalizer()
 
         df = pd.read_csv(csv_path)
 
@@ -92,7 +265,7 @@ class LandmarkDataset(Dataset):
             speaker_count = len(speakers)
         else:
             speaker_count = len(train_speakers if split == 'train' else val_speakers)
-        
+
         print(
             f"LandmarkDataset [{split or 'all'}]: {len(self._rows)} samples "
             f"({speaker_count} speakers, {len(self._class_names)} classes)"
@@ -112,22 +285,22 @@ class LandmarkDataset(Dataset):
     def __getitem__(self, index: int):
         """Returns: (index, views, label) where views is a list of (T, 1404) tensors."""
         row = self._rows[index]
-        lmk = np.load(row["npy_path"])  # (T_orig, 468, 3)
+        lmk = np.load(row["npy_path"])           # (T_orig, 468, 3)
 
-        # Sub-sample to num_frames
-        T_orig = lmk.shape[0]
-        idx = _uniform_indices(T_orig, self.num_frames)
-        lmk = lmk[idx]  # (num_frames, 468, 3)
+        # Normalize face-relative (deterministic — same for both views)
+        lmk = self.normalizer(lmk)               # (T_orig, 468, 3)
 
-        lmk_tensor = torch.from_numpy(lmk).float()  # (T, 468, 3)
-        T = lmk_tensor.shape[0]
-        lmk_tensor = lmk_tensor.view(T, -1)  # (T, 1404)
+        lmk_tensor = torch.from_numpy(lmk).float()  # (T_orig, 468, 3)
 
         if self.transform is not None:
+            # Transform receives full sequence and handles subsampling internally
             views = self.transform(lmk_tensor)
         else:
-            # For SimCLR, we need two views; duplicate if no augmentation
-            views = [lmk_tensor, lmk_tensor.clone()]
+            # Uniform subsampling + flatten for non-augmented use (probing, t-SNE)
+            T_orig = lmk_tensor.shape[0]
+            idx = _uniform_indices(T_orig, self.num_frames)
+            sub = lmk_tensor[idx].view(self.num_frames, -1)   # (T, 1404)
+            views = [sub, sub.clone()]
 
         return index, views, row["label"]
 
@@ -139,6 +312,10 @@ class LandmarkDataset(Dataset):
         return groups
 
 
+# ---------------------------------------------------------------------------
+# Collation
+# ---------------------------------------------------------------------------
+
 def collate_landmark(batch):
     """Collate (index, views, label) tuples into batched tensors."""
     indexes = torch.tensor([b[0] for b in batch], dtype=torch.long)
@@ -147,6 +324,10 @@ def collate_landmark(batch):
     views = [torch.stack([b[1][v] for b in batch]) for v in range(n_views)]
     return indexes, views, labels
 
+
+# ---------------------------------------------------------------------------
+# DataLoader Factory
+# ---------------------------------------------------------------------------
 
 def build_landmark_dataloader(
     csv_path,
@@ -161,6 +342,8 @@ def build_landmark_dataloader(
     shuffle: bool = True,
     drop_last: bool = True,
     pin_memory: bool = True,
+    use_balanced_sampler: bool = False,
+    samples_per_class: int = 8,
 ):
     """Build a DataLoader for landmark SSL pretraining."""
     ds = LandmarkDataset(
@@ -173,15 +356,31 @@ def build_landmark_dataloader(
         seed=seed,
     )
 
-    loader = DataLoader(
-        ds,
-        batch_size=batch_size,
-        shuffle=shuffle,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-        drop_last=drop_last,
-        collate_fn=collate_landmark,
-        persistent_workers=num_workers > 0,
-    )
+    if use_balanced_sampler:
+        sampler = EmotionBalancedSampler(
+            dataset=ds,
+            batch_size=batch_size,
+            samples_per_class=samples_per_class,
+            seed=seed,
+        )
+        loader = DataLoader(
+            ds,
+            batch_sampler=sampler,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            collate_fn=collate_landmark,
+            persistent_workers=num_workers > 0,
+        )
+    else:
+        loader = DataLoader(
+            ds,
+            batch_size=batch_size,
+            shuffle=shuffle,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+            drop_last=drop_last,
+            collate_fn=collate_landmark,
+            persistent_workers=num_workers > 0,
+        )
 
     return loader, ds.num_classes

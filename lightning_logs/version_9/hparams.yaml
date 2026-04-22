@@ -1,0 +1,11 @@
+feature_dim: 512
+lstm_hidden: 384
+temperature: 0.05
+loss_type: supcon
+optimizer_name: adamw
+lr: 0.0003
+weight_decay: 0.0001
+max_epochs: 100
+warmup_epochs: 10
+scheduler_name: warmup_cosine
+num_frames: 16
