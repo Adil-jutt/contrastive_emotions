@@ -71,6 +71,7 @@ class LinearProbeCallback(pl.Callback):
         probe_epochs: int = 20,
         probe_lr: float = 1e-2,
         eval_every_n: int = 10,
+        save_dir: str = None,
     ):
         # Use plain DataLoaders (no balanced sampler, no augmentation)
         self.train_loader = DataLoader(
@@ -95,6 +96,10 @@ class LinearProbeCallback(pl.Callback):
         self.probe_epochs = probe_epochs
         self.probe_lr = probe_lr
         self.eval_every_n = eval_every_n
+        self.save_dir = save_dir
+        self.best_acc = 0.0
+        # {idx: emotion_name} for saving alongside the probe
+        self.label_map = {v: k for k, v in train_dataset._emotion_to_idx.items()}
 
     @torch.no_grad()
     def _extract_features(self, pl_module, loader):
@@ -144,6 +149,20 @@ class LinearProbeCallback(pl.Callback):
 
         pl_module.log("probe/val_acc", acc, on_epoch=True, prog_bar=True, sync_dist=True)
         print(f"\n[Epoch {trainer.current_epoch}] Linear probe val accuracy: {acc * 100:.1f}%")
+
+        # Save probe when it beats the best so far
+        if self.save_dir and acc > self.best_acc:
+            self.best_acc = acc
+            save_path = Path(self.save_dir) / "probe_best.pt"
+            torch.save({
+                "state_dict": probe.state_dict(),
+                "label_map": self.label_map,
+                "feat_dim": feat_dim,
+                "num_classes": self.num_classes,
+                "val_acc": acc,
+                "epoch": trainer.current_epoch,
+            }, save_path)
+            print(f"  → Best probe saved ({acc * 100:.1f}%) → {save_path}")
 
         pl_module.train()
 
@@ -458,6 +477,7 @@ def main():
                 probe_epochs=args.probe_epochs,
                 probe_lr=args.probe_lr,
                 eval_every_n=args.probe_eval_every,
+                save_dir=ckpt_dir,
             )
         )
     elif args.probe_eval_every > 0 and args.no_split:
