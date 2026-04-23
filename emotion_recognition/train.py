@@ -40,6 +40,7 @@ from emotion_recognition.landmark_dataset import (
     build_landmark_dataloader,
     collate_landmark,
 )
+from emotion_recognition.landmark_indices import INPUT_DIM
 from emotion_recognition.models import create_video_ssl_model
 from emotion_recognition.plot_tsne import run_tsne, plot_tsne
 
@@ -128,17 +129,22 @@ class LinearProbeCallback(pl.Callback):
         # Train linear probe (features already extracted — no backprop through encoder)
         probe = nn.Linear(feat_dim, self.num_classes).to(device)
         opt = torch.optim.Adam(probe.parameters(), lr=self.probe_lr, weight_decay=1e-4)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=self.probe_epochs, eta_min=1e-5)
 
-        train_feats  = train_feats.to(device)
-        train_labels = train_labels.to(device)
-
+        # Mini-batch training for better convergence
+        n = train_feats.shape[0]
+        mb = min(256, n)
         probe.train()
         for _ in range(self.probe_epochs):
-            logits = probe(train_feats)
-            loss = F.cross_entropy(logits, train_labels)
-            opt.zero_grad()
-            loss.backward()
-            opt.step()
+            perm = torch.randperm(n)
+            for start in range(0, n, mb):
+                idx = perm[start:start + mb]
+                logits = probe(train_feats[idx].to(device))
+                loss = F.cross_entropy(logits, train_labels[idx].to(device))
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+            sched.step()
 
         # Evaluate on val split
         probe.eval()
@@ -357,7 +363,7 @@ def parse_args():
     g = p.add_argument_group("Linear Probe")
     g.add_argument("--probe_eval_every", type=int, default=10,
                    help="Run linear probe evaluation every N epochs (0 = disable)")
-    g.add_argument("--probe_epochs", type=int, default=20,
+    g.add_argument("--probe_epochs", type=int, default=50,
                    help="Epochs to train the linear probe head")
     g.add_argument("--probe_lr", type=float, default=1e-2,
                    help="Learning rate for linear probe")
@@ -437,9 +443,10 @@ def main():
     if args.balanced_sampler:
         print(f"  → Class-balanced sampling: {args.samples_per_class} samples/class/batch")
 
-    # Build model
+    # Build model — input_dim reflects the filtered landmark set, not all 468
     model = create_video_ssl_model(
         method=args.loss_type,
+        input_dim=INPUT_DIM,
         feature_dim=args.feature_dim,
         lstm_hidden=args.lstm_hidden,
         temperature=args.temperature,

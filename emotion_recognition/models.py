@@ -455,21 +455,22 @@ class VideoSimCLR(pl.LightningModule):
         feature_dim: int = 512,
         lstm_hidden: int = 384,
         temperature: float = 0.05,
-        loss_type: str = "supcon",  # NEW: supcon, simclr, simclr_hard
+        loss_type: str = "supcon",
         optimizer_name: str = "adamw",
         lr: float = 3e-4,
         weight_decay: float = 1e-4,
         max_epochs: int = 100,
         warmup_epochs: int = 10,
         scheduler_name: str = "warmup_cosine",
+        num_frames: int = 16,
+        input_dim: int = 1404,
         **kwargs,
     ):
         super().__init__()
         self.save_hyperparameters(ignore=["backbone", "pool_mode"])
 
-        num_frames = kwargs.get("num_frames", 16)
         self.model = CustomVideoSimCLR(
-            input_dim=1404,
+            input_dim=input_dim,
             feature_dim=feature_dim,
             lstm_hidden=lstm_hidden,
             num_frames=num_frames,

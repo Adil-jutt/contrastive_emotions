@@ -12,6 +12,14 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader, Dataset, Sampler
 
+from emotion_recognition.landmark_indices import (
+    EMOTION_LANDMARK_INDICES,
+    NUM_LANDMARKS,
+    NOSE_TIP_IDX,
+    RIGHT_EYE_IDX,
+    LEFT_EYE_IDX,
+)
+
 
 # ---------------------------------------------------------------------------
 # Landmark Normalization
@@ -21,30 +29,26 @@ class LandmarkNormalizer:
     """
     Face-relative normalization of MediaPipe landmarks.
 
-    Removes absolute head position (translation) and scale — these vary by
-    camera distance and head pose across speakers but carry no emotion signal.
-
-    MediaPipe landmark indices used:
-      - 1:   nose tip  (translation reference)
-      - 33:  right eye inner corner
-      - 263: left eye inner corner  (scale reference: inter-ocular distance)
+    Expects the landmark array to be ALREADY filtered to EMOTION_LANDMARK_INDICES,
+    so anchor positions are the remapped indices from landmark_indices.py, not
+    the raw MediaPipe IDs (1, 33, 263).
     """
 
-    NOSE_TIP  = 1
-    RIGHT_EYE = 33
-    LEFT_EYE  = 263
+    NOSE_TIP  = NOSE_TIP_IDX
+    RIGHT_EYE = RIGHT_EYE_IDX
+    LEFT_EYE  = LEFT_EYE_IDX
 
     def __call__(self, lmk: np.ndarray) -> np.ndarray:
-        # lmk: (T, 468, 3) float32
+        # lmk: (T, N, 3) where N = NUM_LANDMARKS
         # 1. Center each frame on nose tip
-        nose = lmk[:, self.NOSE_TIP, :]          # (T, 3)
-        lmk  = lmk - nose[:, np.newaxis, :]      # (T, 468, 3)
+        nose = lmk[:, self.NOSE_TIP, :]
+        lmk  = lmk - nose[:, np.newaxis, :]
 
         # 2. Scale-normalize by inter-ocular distance per frame
-        right = lmk[:, self.RIGHT_EYE, :]        # (T, 3)
-        left  = lmk[:, self.LEFT_EYE,  :]        # (T, 3)
+        right = lmk[:, self.RIGHT_EYE, :]
+        left  = lmk[:, self.LEFT_EYE,  :]
         iod   = np.linalg.norm(right - left, axis=1, keepdims=True)  # (T, 1)
-        lmk   = lmk / np.maximum(iod[:, np.newaxis, :], 1e-6)        # (T, 468, 3)
+        lmk   = lmk / np.maximum(iod[:, np.newaxis, :], 1e-6)
 
         return lmk
 
@@ -57,8 +61,8 @@ class AugmentedLandmarkView:
     """
     Produces two stochastically augmented views of a landmark sequence.
 
-    Input:  (T_orig, 468, 3) float32 tensor — full sequence after normalization
-    Output: list of two (num_frames, 1404) tensors with independent augmentations
+    Input:  (T_orig, N, 3) float32 tensor — filtered+normalized sequence
+    Output: list of two (num_frames, N*3) tensors with independent augmentations
 
     Augmentation pipeline (applied independently per view):
       1. Temporal jitter:     random frame subsampling (different per view)
@@ -81,7 +85,7 @@ class AugmentedLandmarkView:
         self.temporal_mask_prob = temporal_mask_prob
         self.temporal_mask_frames = max(1, int(num_frames * temporal_mask_ratio))
         self.coord_dropout_prob = coord_dropout_prob
-        self.coord_dropout_n = max(1, int(468 * coord_dropout_ratio))  # ~47 landmarks
+        self.coord_dropout_n = max(1, int(NUM_LANDMARKS * coord_dropout_ratio))
 
     def _augment(self, x: torch.Tensor) -> torch.Tensor:
         # x: (T_orig, 468, 3)
@@ -109,7 +113,7 @@ class AugmentedLandmarkView:
 
         # 4. Coordinate dropout: zero out random landmarks (all 3 coords)
         if torch.rand(1).item() < self.coord_dropout_prob:
-            lmk_idx   = torch.randperm(468)[:self.coord_dropout_n]
+            lmk_idx   = torch.randperm(NUM_LANDMARKS)[:self.coord_dropout_n]
             coord_idx = torch.cat([lmk_idx * 3 + c for c in range(3)])
             x[:, coord_idx] = 0.0
 
@@ -283,12 +287,13 @@ class LandmarkDataset(Dataset):
         return len(self._rows)
 
     def __getitem__(self, index: int):
-        """Returns: (index, views, label) where views is a list of (T, 1404) tensors."""
+        """Returns: (index, views, label) where views is a list of (T, INPUT_DIM) tensors."""
         row = self._rows[index]
-        lmk = np.load(row["npy_path"])           # (T_orig, 468, 3)
+        lmk = np.load(row["npy_path"])                        # (T_orig, 468, 3)
+        lmk = lmk[:, EMOTION_LANDMARK_INDICES, :]             # (T_orig, N, 3)
 
         # Normalize face-relative (deterministic — same for both views)
-        lmk = self.normalizer(lmk)               # (T_orig, 468, 3)
+        lmk = self.normalizer(lmk)                            # (T_orig, N, 3)
 
         lmk_tensor = torch.from_numpy(lmk).float()  # (T_orig, 468, 3)
 

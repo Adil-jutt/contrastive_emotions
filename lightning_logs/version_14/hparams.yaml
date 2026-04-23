@@ -1,0 +1,15 @@
+num_classes: 6
+feat_dim: 1024
+frozen_epochs: 5
+lr_head: 0.001
+lr_encoder: 1.0e-05
+weight_decay: 0.0001
+max_epochs: 60
+label_smoothing: 0.1
+label_map:
+  0: Angry
+  1: Disgusted
+  2: Fearful
+  3: Happy
+  4: Neutral
+  5: Sad
