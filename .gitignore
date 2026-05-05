@@ -5,3 +5,12 @@ test
 emotion_output.mp4
 out.mp4
 output_emotion.mp4
+plots
+lightning_logs
+__pycache__
+*.pyc
+*.pkl
+*.h5
+*.pt
+*.ckpt
+*.log
